@@ -29,17 +29,21 @@
 ; AES-128 encryption, NASM 32-bit, cdecl: void E(void *s).
 ; s[0..15] is plaintext, replaced by ciphertext; s[16..31] is the unchanged key.
 ; All general-purpose registers are preserved. The direction flag must be clear.
-; Default ECB: 177 bytes, table-free. CTR=1 adds 67 bytes (244 bytes total).
-; STATIC=1 selects the faster 399-byte table build (466 bytes with CTR).
+; Default ECB: 175 bytes, table-free. CTR=1 adds 67 bytes (242 bytes total).
+; STATIC=1 selects the faster 397-byte table build (464 bytes with CTR).
 ; DYNAMIC=1 remains accepted and overrides STATIC when both are defined.
 ; The exponentiation S-box favors size over speed; it is substantially slower.
-; Peak ECB stack excludes the caller's return slot: 136 bytes, or 104 STATIC.
+; Peak ECB stack excludes the caller's return slot: 108 bytes, or 100 STATIC.
 ; Flat binary: nasm -f bin -DBIN axb.asm -o axb.bin
 ; Win32 object: nasm -f win32 axb.asm -o axb.obj
 ; Define CTR to additionally export encrypt/_encrypt with the existing four-argument API.
 ;
-; Uses the reference's byte xtime, exponentiation, and indirect helper layout;
-; MixColumns combines two rotations through ROR16(w ^ ROR8(w)).
+; Structure from the reference's byte xtime, exponentiation S-box and
+; MixColumns via ROR16(w ^ ROR8(w)), as in ax.asm: the S-box is called directly
+; and xtime is inlined (no helper pointers); SubWord(RotWord) is a "rol 8;
+; S-box" loop entered at the S-box, then one loop writes the state and expands
+; the key in place; rc is kept in dl; MixColumns' inner loop counts in ch by
+; adding 0x40 until it carries. Previous version: 177 bytes.
 
 bits 32
 
@@ -70,26 +74,8 @@ E:
     add     ecx, ecx
     rep     movsd
     popad
-    call    .xtime_end
-
-; Multiply AL by 2 in GF(2^8), preserving EAX's upper bytes.
-.xtime:
-    add     al, al
-    jnc     .xtime_ret
-    xor     al, 0x1b
-.xtime_ret:
-    ret
-
-; Compute AL's inverse and affine transform; internal callers supply ECX<=255.
-; Preserve registers and return AL through PUSHAD's saved EAX.
-; Neither helper requires a particular carry flag.
-.sbox:
 %ifndef DYNAMIC
-    push    ebx
-    add     ebx, .table-.sbox
-    xlatb
-    pop     ebx
-    ret
+    call    .round_start        ; EBX = S-box table, kept by every PUSHAD
 .table:
     db 0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5
     db 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76
@@ -123,61 +109,30 @@ E:
     db 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf
     db 0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68
     db 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16
-%else
-    pushad
-    mov     dl, al
-    mov     cl, 253
-.power:
-    push    byte 8
-    pop     ebx                 ; BH=0, BL=8
-    xchg    al, bh              ; multiplier in BH, accumulator AL=0
-.product:
-    call    ebp
-    add     bh, bh
-    jnc     .no_add
-    xor     al, dl
-.no_add:
-    dec     ebx                 ; BL counts down; BH is zero after eight shifts
-    jnz     .product
-    loop    .power
-
-; The 253 products turn x into x^254 (the inverse, with 0 mapped to 0).
-    mov     dl, al
-    mov     cl, 4
-.affine:
-    rol     dl, 1
-    xor     al, dl
-    loop    .affine
-.affine_constant:
-    xor     al, 0x63
-    mov     [esp+28], al        ; replace saved AL with the S-box result
-    popad
-    ret
-
+.round_start:
+    pop     ebx
 %endif
-
-.xtime_end:
-    pop     ebp                 ; callable, position-independent xtime
-    lea     ebx, [ebp+.sbox-.xtime] ; nearby helper permits short indirect calls
 
 .round:
     pushad
-    xchg    esi, edi
+    xchg    esi, edi            ; ESI = state, EDI = s
+    xchg    eax, edx            ; DL = round constant (EDX was 0)
     mov     eax, [esi+28]
-    ror     eax, 8
+    jmp     .sub_byte           ; 3 rotates: SubWord(RotWord(k[3]))
+.sub_rot:
+    rol     eax, 8
+.sub_byte:
+    call    .sbox
+    loop    .sub_rot
+    xor     al, dl
+    mov     cl, 4
 .add_key:
     mov     edx, [esi+16]
     xor     [esi], edx
     movsd                       ; publish current state
-    call    ebx
-    ror     eax, 8
+    xor     eax, edx
+    mov     [esi+12], eax       ; expand the key in place
     loop    .add_key
-    xor     eax, [esp+28]        ; round constant already saved by PUSHAD
-    mov     cl, 4
-.expand_key:
-    xor     [esi], eax
-    lodsd
-    loop    .expand_key
     popad
     cmp     al, 0x6c            ; ten rounds completed
     jne     .next_round
@@ -185,11 +140,14 @@ E:
     popad
     ret
 .next_round:
-    call    ebp                 ; outer EAX contains only the byte round constant
+    add     al, al              ; round constant = xtime(round constant)
+    jnc     .rc_ok
+    xor     al, 0x1b
+.rc_ok:
     pushad
 .sub_shift:
     lodsb
-    call    ebx
+    call    .sbox
     mov     [edi+edx], al
     sub     edx, 3
     and     edx, 15
@@ -204,13 +162,14 @@ E:
     ror     edx, 8
     xor     eax, edx
     mov     esi, eax            ; d = w ^ ROR8(w)
-    push    ecx
-    mov     cl, 4
 .mix_xtime:
-    call    ebp
+    add     al, al
+    jnc     .mix_rot
+    xor     al, 0x1b
+.mix_rot:
     ror     eax, 8
-    loop    .mix_xtime
-    pop     ecx
+    add     ch, 0x40            ; CH: 0x40, 0x80, 0xC0, then carry to 0
+    jnc     .mix_xtime
     ror     esi, 16             ; ROR16(d) = ROR16(w) ^ ROR24(w)
     xor     eax, esi
     xor     eax, edx
@@ -218,6 +177,44 @@ E:
     loop    .mix_columns
     popad
     jmp     .round
+
+; AL = S(AL); keeps ECX, EDX, ESI, EDI and EAX's upper bytes.
+.sbox:
+%ifndef DYNAMIC
+    xlatb
+    ret
+%else
+    push    ecx
+    movzx   ebp, al             ; x (EBX, EBP are restored by the callers' POPAD)
+    mov     cl, 253
+.power:
+    push    byte 8
+    pop     ebx                 ; BH=0, BL=8
+    xchg    al, bh              ; multiplier in BH, accumulator AL=0
+.product:
+    add     al, al
+    jnc     .no_red
+    xor     al, 0x1b
+.no_red:
+    add     bh, bh
+    jnc     .no_add
+    xor     eax, ebp
+.no_add:
+    dec     ebx                 ; BL counts down; BH is zero after eight shifts
+    jnz     .product
+    loop    .power
+
+; The 253 products turn x into x^254 (the inverse, with 0 mapped to 0).
+    mov     bl, al
+    mov     cl, 4
+.affine:
+    rol     bl, 1
+    xor     al, bl
+    loop    .affine
+    xor     al, 0x63
+    pop     ecx
+    ret
+%endif
 
 %ifdef CTR
     %ifndef BIN

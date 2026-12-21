@@ -28,16 +28,19 @@
 # 32-bit cdecl: void aes_ecb_asm(void *s).
 # s[0..15] is plaintext (replaced by ciphertext); s[16..31] is the unchanged key.
 # All general-purpose registers are preserved. The direction flag must be clear.
-# Default ECB: 177 bytes, table-free; CTR=1 adds 67 bytes (244 bytes total).
+# Default ECB: 175 bytes, table-free; CTR=1 adds 67 bytes (242 bytes total).
 # CTR=1 exports aes_ctr/aes_ctr_encrypt and their underscore-prefixed aliases.
-# STATIC=1 selects the faster 399-byte table build (466 bytes with CTR).
+# STATIC=1 selects the faster 397-byte table build (464 bytes with CTR).
 # DYNAMIC=1 remains accepted and overrides STATIC when both are defined.
 # The exponentiation S-box favors size over speed and is substantially slower.
-# Peak ECB stack excludes the caller's return slot: 136 bytes, or 104 STATIC.
+# Peak ECB stack excludes the caller's return slot: 108 bytes, or 100 STATIC.
 # Build: as --32 ax.s -o ax.o; add --defsym CTR=1 or --defsym STATIC=1 as needed.
-# Helper offsets below deliberately use known constants: GAS cannot shrink
-# these label differences to imm8/disp8 as NASM does. Byte equality is checked
-# against the NASM counterpart for both S-box modes and both CTR configurations.
+# The S-box is called directly and xtime is inlined (no helper pointers);
+# SubWord(RotWord) is a "rol 8; S-box" loop entered at the S-box, then one loop
+# writes the state and expands the key in place; rc is kept in DL; MixColumns'
+# inner loop counts in CH by adding 0x40 until it carries. Previous version:
+# 177 bytes. Byte equality is checked against the NASM counterpart for both
+# S-box modes and both CTR configurations.
 
     .intel_syntax noprefix
     .code32
@@ -70,30 +73,9 @@ aes_ecb_asm:
     add     ecx, ecx
     rep     movsd
     popad
-    call    .Lxtime_end
-
-# Multiply AL by 2 in GF(2^8), preserving EAX's upper bytes.
-.Lxtime:
-    add     al, al
-    jnc     .Lxtime_ret
-    xor     al, 0x1b
-.Lxtime_ret:
-    ret
-
-# Compute AL's inverse and affine transform; internal callers supply ECX<=255.
-# Preserve registers and return AL through PUSHAD's saved EAX.
-# Neither helper requires a particular carry flag.
-.Lsbox:
 .ifndef DYNAMIC
-    push    ebx
-    add     ebx, 7              # seven-byte lookup prefix; keep table adjacent
-    xlatb
-    pop     ebx
-    ret
+    call    .Lround_start       # EBX = S-box table, kept by every PUSHAD
 .Ltable:
-    .if .Ltable-.Lsbox != 7
-      .error "Update the compact S-box table offset"
-    .endif
     .byte 0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5
     .byte 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76
     .byte 0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0
@@ -126,61 +108,30 @@ aes_ecb_asm:
     .byte 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf
     .byte 0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68
     .byte 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16
-.else
-    pushad
-    mov     dl, al
-    mov     cl, 253
-.Lpower:
-    push    8
-    pop     ebx                 # BH=0, BL=8
-    .byte   0x86, 0xc7          # xchg al,bh; fixed ModRM for NASM/GAS/LLVM parity
-.Lproduct:
-    call    ebp
-    add     bh, bh
-    jnc     .Lno_add
-    xor     al, dl
-.Lno_add:
-    dec     ebx                 # BL counts down; BH is zero after eight shifts
-    jnz     .Lproduct
-    loop    .Lpower
-
-# The 253 products turn x into x^254 (the inverse, with 0 mapped to 0).
-    mov     dl, al
-    mov     cl, 4
-.Laffine:
-    rol     dl, 1
-    xor     al, dl
-    loop    .Laffine
-.Laffine_constant:
-    xor     al, 0x63
-    mov     [esp+28], al        # replace saved AL with the S-box result
-    popad
-    ret
-
+.Lround_start:
+    pop     ebx
 .endif
-
-.Lxtime_end:
-    pop     ebp                 # callable, position-independent xtime
-    lea     ebx, [ebp+7]        # seven-byte xtime; disp8 permits short helper calls
 
 .Lround:
     pushad
     .byte   0x87, 0xf7          # xchg esi,edi; fixed ModRM for NASM/GAS/LLVM parity
+    xchg    eax, edx            # DL = round constant (EDX was 0)
     mov     eax, [esi+28]
-    ror     eax, 8
+    jmp     .Lsub_byte          # 3 rotates: SubWord(RotWord(k[3]))
+.Lsub_rot:
+    rol     eax, 8
+.Lsub_byte:
+    call    .Lsbox
+    loop    .Lsub_rot
+    xor     al, dl
+    mov     cl, 4
 .Ladd_key:
     mov     edx, [esi+16]
     xor     [esi], edx
     movsd                       # publish current state
-    call    ebx
-    ror     eax, 8
+    xor     eax, edx
+    mov     [esi+12], eax       # expand the key in place
     loop    .Ladd_key
-    xor     eax, [esp+28]        # round constant already saved by PUSHAD
-    mov     cl, 4
-.Lexpand_key:
-    xor     [esi], eax
-    lodsd
-    loop    .Lexpand_key
     popad
     cmp     al, 0x6c            # ten rounds completed
     jne     .Lnext_round
@@ -188,11 +139,14 @@ aes_ecb_asm:
     popad
     ret
 .Lnext_round:
-    call    ebp                 # outer EAX contains only the byte round constant
+    add     al, al              # round constant = xtime(round constant)
+    jnc     .Lrc_ok
+    xor     al, 0x1b
+.Lrc_ok:
     pushad
 .Lsub_shift:
     lodsb
-    call    ebx
+    call    .Lsbox
     mov     [edi+edx], al
     sub     edx, 3
     and     edx, 15
@@ -207,13 +161,14 @@ aes_ecb_asm:
     ror     edx, 8
     xor     eax, edx
     mov     esi, eax            # d = w ^ ROR8(w)
-    push    ecx
-    mov     cl, 4
 .Lmix_xtime:
-    call    ebp
+    add     al, al
+    jnc     .Lmix_rot
+    xor     al, 0x1b
+.Lmix_rot:
     ror     eax, 8
-    loop    .Lmix_xtime
-    pop     ecx
+    add     ch, 0x40            # CH: 0x40, 0x80, 0xC0, then carry to 0
+    jnc     .Lmix_xtime
     ror     esi, 16             # ROR16(d) = ROR16(w) ^ ROR24(w)
     xor     eax, esi
     xor     eax, edx
@@ -221,6 +176,44 @@ aes_ecb_asm:
     loop    .Lmix_columns
     popad
     jmp     .Lround
+
+# AL = S(AL); keeps ECX, EDX, ESI, EDI and EAX's upper bytes.
+.Lsbox:
+.ifndef DYNAMIC
+    xlatb
+    ret
+.else
+    push    ecx
+    movzx   ebp, al             # x (EBX, EBP are restored by the callers' POPAD)
+    mov     cl, 253
+.Lpower:
+    push    8
+    pop     ebx                 # BH=0, BL=8
+    .byte   0x86, 0xc7          # xchg al,bh; fixed ModRM for NASM/GAS/LLVM parity
+.Lproduct:
+    add     al, al
+    jnc     .Lno_red
+    xor     al, 0x1b
+.Lno_red:
+    add     bh, bh
+    jnc     .Lno_add
+    xor     eax, ebp
+.Lno_add:
+    dec     ebx                 # BL counts down; BH is zero after eight shifts
+    jnz     .Lproduct
+    loop    .Lpower
+
+# The 253 products turn x into x^254 (the inverse, with 0 mapped to 0).
+    mov     bl, al
+    mov     cl, 4
+.Laffine:
+    rol     bl, 1
+    xor     al, bl
+    loop    .Laffine
+    xor     al, 0x63
+    pop     ecx
+    ret
+.endif
 
 .ifdef CTR
     .ifndef BIN

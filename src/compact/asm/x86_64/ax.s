@@ -25,13 +25,17 @@
   For more information, please refer to <http://unlicense.org/> */
 
 # AES-128 encryption for x86-64, using baseline integer instructions.
-# Default ECB: 210 bytes, table-free and slower. STATIC=1 selects the faster table.
+# Default ECB: 204 bytes, table-free and slower. STATIC=1 selects the faster table.
 # DYNAMIC=1 is still accepted and takes precedence if both flags are defined.
 # WIN=1 selects Microsoft x64 arguments; otherwise use System V AMD64.
 # CTR=1 exports aes_ctr/aes_ctr_encrypt and their underscore-prefixed aliases.
 # ECB input is 32 bytes: plaintext then key. The key and all GPRs are preserved.
-# Peak ECB stack, excluding the caller's return address: 152 bytes, or 128 STATIC.
+# Peak ECB stack, excluding the caller's return address: 120 bytes, or 120 STATIC.
 # The direction flag must be clear, as required by both calling conventions.
+# xtime is inlined at its three uses (rc update, the S-box's multiply by 3 and
+# MixColumns, whose inner loop counts in CH by adding 0x40 until it carries),
+# so no RBP helper pointer is set up or saved; the S-box uses AH as scratch
+# instead of saving RDX. Previous version: 210 bytes.
 
     .ifndef STATIC
       .ifndef DYNAMIC
@@ -51,7 +55,6 @@ _aes_ecb_asm:
     push   rdx
     push   rsi
     push   rdi
-    push   rbp
 .ifdef WIN
     push   rcx
 .else
@@ -71,26 +74,8 @@ _aes_ecb_asm:
     push   rsp
     pop    rdi
 
-    # Save the helper's position-independent address for two-byte CALL RBP.
-    call   .Lafter_mul
-.Lmul:
-    # Packed xtime: multiply all four bytes of EAX by two; preserve RCX.
-    push   rcx
-    mov    cl, 4
-.Lmul_byte:
-    add    al, al
-    jnc    .Lmul_rotate
-    xor    al, 27
-.Lmul_rotate:
-    ror    eax, 8
-    loop   .Lmul_byte
-    pop    rcx
-    ret
-.Lafter_mul:
-    pop    rbp
-
 .Lround:
-    # RCX stays four between rounds; helpers and MixColumns preserve it.
+    # RCX stays four between rounds; the S-box and MixColumns preserve it.
     push   rcx
     push   rsi
     push   rdi
@@ -119,19 +104,11 @@ _aes_ecb_asm:
     xchg   eax, edx            # restore the small, positive round constant
     cdq                       # discard the expanded key word; reset ShiftRows
     cmp    al, 108
-    jne    .Lupdate
-    add    rsp, 32
-    pop    rbp
-    pop    rdi
-    pop    rsi
-    pop    rdx
-    pop    rcx
-    pop    rbx
-    pop    rax
-    ret
-
-.Lupdate:
-    call   rbp
+    je     .Ldone              # exit placed after MixColumns keeps jumps short
+    add    al, al              # round constant = xtime(round constant)
+    jnc    .Lrc_ok
+    xor    al, 27
+.Lrc_ok:
     push   rax
     push   rsi
 .Lshift:
@@ -158,8 +135,15 @@ _aes_ecb_asm:
     mov    edx, eax
     ror    edx, 8
     xor    eax, edx
-    mov    ebx, eax            # d = w ^ ROR(w,8), preserved by xtime
-    call   rbp
+    mov    ebx, eax            # d = w ^ ROR(w,8)
+.Lmix_xtime:
+    add    al, al              # packed xtime of all four bytes
+    jnc    .Lmix_rotate
+    xor    al, 27
+.Lmix_rotate:
+    ror    eax, 8
+    add    ch, 0x40            # CH: 0x40, 0x80, 0xC0, then carry to 0
+    jnc    .Lmix_xtime
     ror    ebx, 16             # ROR(d,16) = ROR(w,16) ^ ROR(w,24)
     xor    eax, ebx
     xor    eax, edx
@@ -169,6 +153,16 @@ _aes_ecb_asm:
     pop    rcx
     pop    rax
     jmp    .Lround
+
+.Ldone:
+    add    rsp, 32
+    pop    rdi
+    pop    rsi
+    pop    rdx
+    pop    rcx
+    pop    rbx
+    pop    rax
+    ret
 
 # Both S-box variants may clobber RBX, which is saved by the public entry point.
 .Lsbox:
@@ -210,9 +204,9 @@ _aes_ecb_asm:
     pop    rbx
     xlatb
 .else
-    # Keep the original word in EBX and compute its substituted byte in AL.
+    # Keep the original word in EBX and compute its substituted byte in AL;
+    # AH is free scratch because only AL reaches the final SHRD.
     push   rcx
-    push   rdx
     xchg   eax, ebx
     test   bl, bl
     setnz  al                  # nonzero input starts the field generator at one
@@ -224,22 +218,24 @@ _aes_ecb_asm:
     mov    al, 1
     xor    bl, bl              # zero cannot match a nonzero field element again
 .Linverse_next:
-    mov    dh, al
-    call   rbp
-    xor    al, dh
+    mov    ah, al
+    add    al, al              # AL = 3 * AL in GF(2^8)
+    jnc    .Linverse_xor
+    xor    al, 27
+.Linverse_xor:
+    xor    al, ah
     loop   .Linverse
-    mov    dl, al
+    mov    ah, al
     mov    cl, 4
 .Laffine:
-    rol    dl, 1
-    xor    al, dl
+    rol    ah, 1
+    xor    al, ah
     loop   .Laffine
 .Laffine_end:
     xor    al, 99
     # Fuse low-byte insertion and ROR8; BL retains the substituted byte.
     shrd   ebx, eax, 8
     xchg   eax, ebx
-    pop    rdx
     pop    rcx
 .endif
     ret
